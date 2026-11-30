@@ -1,0 +1,94 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+  -webkit-tap-highlight-color: transparent;
+}
+
+@layer base {
+  html {
+    background: #090b10;
+  }
+  body {
+    font-feature-settings: "kern";
+    text-rendering: optimizeLegibility;
+  }
+  /* Grid and flex children may shrink below their content width, so long unbroken strings
+     (IBANs, references, merchant names) truncate or wrap instead of widening the page on phones.
+     Zero specificity, so any explicit min-w-* utility still wins. */
+  :where(.grid) > *,
+  :where(.flex-1) {
+    min-width: 0;
+  }
+  /* Arabic glyphs read better with a touch more line height. */
+  html[dir="rtl"] body {
+    line-height: 1.7;
+  }
+  ::selection {
+    background: rgba(214, 177, 94, 0.35);
+    color: #fff;
+  }
+  :focus-visible {
+    outline: 2px solid #d6b15e;
+    outline-offset: 2px;
+  }
+  input[type="date"]::-webkit-calendar-picker-indicator,
+  input[type="datetime-local"]::-webkit-calendar-picker-indicator {
+    filter: invert(0.8);
+  }
+}
+
+@layer utilities {
+  .num {
+    font-variant-numeric: tabular-nums lining-nums;
+  }
+}
+
+/* Splash: wedges pressed in sequence, like a stylus into clay. */
+@keyframes press {
+  0% {
+    transform: scaleX(0);
+    opacity: 0;
+  }
+  60% {
+    opacity: 1;
+  }
+  100% {
+    transform: scaleX(1);
+    opacity: 1;
+  }
+}
+.splash-wedge {
+  transform-box: fill-box;
+  transform-origin: left center;
+  animation: press 560ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+.splash-wedge:nth-of-type(2) {
+  animation-delay: 140ms;
+}
+.splash-wedge:nth-of-type(3) {
+  animation-delay: 280ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #fff !important;
+    color: #000 !important;
+  }
+}

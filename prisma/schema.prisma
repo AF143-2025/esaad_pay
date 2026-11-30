@@ -1,0 +1,1164 @@
+// ESAAD PAY — database schema (PostgreSQL)
+//
+// Conventions
+// - Money is always stored as BigInt in ISO 4217 minor units (IQD exponent 3, USD exponent 2). Never floats.
+// - ledger_transactions, ledger_entries and audit_logs are append-only (enforced by database triggers,
+//   see migrations/*_ledger_integrity). Ledger account balances can only change through ledger postings.
+// - Full card numbers (PAN), CVV and card credentials are NEVER stored. Cards are referenced by provider tokens.
+// - Identity document numbers are encrypted (AES-256-GCM) with a keyed blind index for duplicate detection.
+
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "debian-openssl-3.0.x", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ───────────────────────────── Enums ─────────────────────────────
+
+enum UserStatus {
+  PENDING_VERIFICATION
+  ACTIVE
+  SUSPENDED
+  CLOSED
+}
+
+enum KycStatus {
+  NOT_SUBMITTED
+  PENDING
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+  ADDITIONAL_INFO_REQUIRED
+}
+
+enum IdentityDocumentType {
+  NATIONAL_ID
+  PASSPORT
+  RESIDENCE_PERMIT
+}
+
+enum Currency {
+  IQD
+  USD
+}
+
+enum RiskLevel {
+  LOW
+  MEDIUM
+  HIGH
+}
+
+enum LedgerAccountType {
+  ASSET
+  LIABILITY
+  REVENUE
+  EXPENSE
+  EQUITY
+}
+
+enum LedgerAccountPurpose {
+  CUSTOMER_WALLET
+  PARTNER_SETTLEMENT
+  WITHDRAWAL_CLEARING
+  CARD_AUTH_CLEARING
+  FEE_REVENUE
+  OPERATIONAL_ADJUSTMENTS
+  SUSPENSE
+}
+
+enum EntryDirection {
+  DEBIT
+  CREDIT
+}
+
+enum LedgerTransactionKind {
+  DEPOSIT
+  WITHDRAWAL_RESERVE
+  WITHDRAWAL_SETTLE
+  WITHDRAWAL_RELEASE
+  TRANSFER
+  CARD_AUTHORIZATION
+  CARD_SETTLEMENT
+  CARD_REVERSAL
+  CARD_REFUND
+  FEE
+  FEE_REFUND
+  ADJUSTMENT
+}
+
+enum TransactionStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  REVERSED
+}
+
+enum TransactionCategory {
+  ONLINE_SHOPPING
+  POS_PURCHASE
+  TRANSFER
+  DEPOSIT
+  WITHDRAWAL
+  FEE
+  REFUND
+  ADJUSTMENT
+}
+
+enum TransactionDirection {
+  IN
+  OUT
+}
+
+enum WalletStatus {
+  ACTIVE
+  FROZEN
+  CLOSED
+}
+
+enum CardNetwork {
+  VISA
+  MASTERCARD
+}
+
+enum CardProductType {
+  DEBIT
+  PREPAID
+}
+
+enum CardForm {
+  VIRTUAL
+  PHYSICAL
+}
+
+enum CardStatus {
+  REQUESTED
+  PENDING_APPROVAL
+  AWAITING_ACTIVATION
+  ACTIVE
+  FROZEN
+  BLOCKED
+  EXPIRED
+  CANCELLED
+}
+
+enum CardRequestType {
+  NEW
+  REPLACEMENT
+}
+
+enum CardRequestStatus {
+  REQUESTED
+  SUBMITTED
+  ISSUED
+  REJECTED
+  FAILED
+  CANCELLED
+}
+
+enum DeliveryStatus {
+  NOT_APPLICABLE
+  PREPARING
+  SHIPPED
+  OUT_FOR_DELIVERY
+  DELIVERED
+  RETURNED
+}
+
+enum DepositMethod {
+  BANK_TRANSFER
+  PARTNER_AGENT
+}
+
+enum NotificationChannel {
+  IN_APP
+  SMS
+  EMAIL
+  PUSH
+}
+
+enum NotificationStatus {
+  QUEUED
+  SENT
+  FAILED
+}
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  WAITING_FOR_CUSTOMER
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum TicketCategory {
+  ACCOUNT
+  KYC
+  WALLET
+  CARDS
+  TRANSACTIONS
+  TECHNICAL
+  COMPLAINT
+  OTHER
+}
+
+enum MessageAuthorType {
+  CUSTOMER
+  ADMIN
+  GUEST
+  SYSTEM
+}
+
+enum AdminStatus {
+  ACTIVE
+  DISABLED
+}
+
+enum ActorType {
+  CUSTOMER
+  ADMIN
+  SYSTEM
+  PROVIDER
+}
+
+enum SessionSubject {
+  CUSTOMER
+  ADMIN
+}
+
+enum SessionStage {
+  PENDING_OTP
+  PENDING_MFA
+  PENDING_MFA_ENROLLMENT
+  ACTIVE
+}
+
+enum OtpPurpose {
+  PHONE_VERIFICATION
+  EMAIL_VERIFICATION
+  LOGIN
+}
+
+enum OtpChannel {
+  SMS
+  EMAIL
+}
+
+enum FilePurpose {
+  KYC_DOCUMENT
+  SUPPORT_ATTACHMENT
+}
+
+enum AmlRule {
+  LARGE_TRANSACTION
+  HIGH_VELOCITY
+  STRUCTURING
+  NEW_ACCOUNT_HIGH_VALUE
+  DUPLICATE_IDENTITY
+  MANUAL
+}
+
+enum AmlAlertStatus {
+  OPEN
+  DISMISSED
+  ESCALATED
+}
+
+enum ComplianceCaseStatus {
+  OPEN
+  INVESTIGATING
+  PENDING_DECISION
+  CLOSED_NO_ACTION
+  CLOSED_REPORTED
+}
+
+enum StrStatus {
+  NOT_STARTED
+  DRAFT
+  PENDING_APPROVAL
+  APPROVED_FOR_FILING
+  FILED
+}
+
+enum WebhookStatus {
+  RECEIVED
+  PROCESSED
+  FAILED
+  IGNORED
+}
+
+enum ApprovalType {
+  FINANCIAL_ADJUSTMENT
+  REFUND
+  SETTINGS_CHANGE
+  EXCHANGE_RATE
+}
+
+enum ApprovalStatus {
+  PENDING
+  EXECUTED
+  REJECTED
+  FAILED
+}
+
+enum IdempotencyStatus {
+  IN_PROGRESS
+  COMPLETED
+}
+
+// ──────────────────────── Customers & identity ────────────────────────
+
+model User {
+  id                String     @id @default(cuid())
+  email             String     @unique
+  phone             String     @unique
+  passwordHash      String
+  status            UserStatus @default(PENDING_VERIFICATION)
+  emailVerifiedAt   DateTime?
+  phoneVerifiedAt   DateTime?
+  preferredLocale   String     @default("ar")
+  failedLoginCount  Int        @default(0)
+  lockedUntil       DateTime?
+  lastLoginAt       DateTime?
+  passwordChangedAt DateTime   @default(now())
+  termsAcceptedAt   DateTime
+  termsVersion      String
+  privacyAcceptedAt DateTime
+  privacyVersion    String
+  suspendedReason   String?
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+  deletedAt         DateTime?
+
+  profile             CustomerProfile?
+  sessions            Session[]
+  otpChallenges       OtpChallenge[]
+  identityDocuments   IdentityDocument[]
+  kycApplications     KycApplication[]
+  wallets             Wallet[]
+  paymentTransactions PaymentTransaction[]
+  cards               Card[]
+  cardRequests        CardRequest[]
+  sentTransfers       Transfer[]           @relation("TransferSender")
+  receivedTransfers   Transfer[]           @relation("TransferRecipient")
+  deposits            Deposit[]
+  withdrawals         Withdrawal[]
+  notifications       Notification[]
+  supportTickets      SupportTicket[]
+  files               StoredFile[]
+  amlAlerts           AmlAlert[]
+  complianceCases     ComplianceCase[]
+
+  @@index([status])
+  @@index([createdAt])
+  @@map("users")
+}
+
+model CustomerProfile {
+  id                 String    @id @default(cuid())
+  userId             String    @unique
+  user               User      @relation(fields: [userId], references: [id], onDelete: Restrict)
+  customerNumber     String    @unique
+  fullName           String
+  nameAr             String
+  nameEn             String
+  dateOfBirth        DateTime? @db.Date
+  nationality        String?
+  country            String    @default("IQ")
+  city               String?
+  addressLine        String?
+  kycStatus          KycStatus @default(NOT_SUBMITTED)
+  kycTier            Int       @default(0)
+  riskLevel          RiskLevel @default(LOW)
+  riskFactors        Json      @default("[]")
+  riskOverrideReason String?
+  isPep              Boolean   @default(false)
+  providerCustomerId String?   @unique
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  @@index([kycStatus])
+  @@index([riskLevel])
+  @@map("customer_profiles")
+}
+
+model StoredFile {
+  id                String      @id @default(cuid())
+  ownerUserId       String?
+  owner             User?       @relation(fields: [ownerUserId], references: [id], onDelete: Restrict)
+  uploadedByAdminId String?
+  purpose           FilePurpose
+  mimeType          String
+  sizeBytes         Int
+  sha256            String
+  storageKey        String      @unique
+  originalName      String?
+  createdAt         DateTime    @default(now())
+  deletedAt         DateTime?
+
+  documentFronts  IdentityDocument[] @relation("DocumentFront")
+  documentBacks   IdentityDocument[] @relation("DocumentBack")
+  documentSelfies IdentityDocument[] @relation("DocumentSelfie")
+
+  @@index([ownerUserId])
+  @@map("stored_files")
+}
+
+model IdentityDocument {
+  id                  String               @id @default(cuid())
+  userId              String
+  user                User                 @relation(fields: [userId], references: [id], onDelete: Restrict)
+  kycApplicationId    String
+  kycApplication      KycApplication       @relation(fields: [kycApplicationId], references: [id], onDelete: Restrict)
+  type                IdentityDocumentType
+  documentNumberEnc   String
+  documentNumberHash  String
+  documentNumberLast4 String
+  issuingCountry      String
+  expiryDate          DateTime?            @db.Date
+  frontFileId         String
+  frontFile           StoredFile           @relation("DocumentFront", fields: [frontFileId], references: [id])
+  backFileId          String?
+  backFile            StoredFile?          @relation("DocumentBack", fields: [backFileId], references: [id])
+  selfieFileId        String?
+  selfieFile          StoredFile?          @relation("DocumentSelfie", fields: [selfieFileId], references: [id])
+  createdAt           DateTime             @default(now())
+
+  @@index([documentNumberHash])
+  @@index([userId])
+  @@map("identity_documents")
+}
+
+model KycApplication {
+  id                  String             @id @default(cuid())
+  reference           String             @unique
+  userId              String
+  user                User               @relation(fields: [userId], references: [id], onDelete: Restrict)
+  status              KycStatus          @default(PENDING)
+  submittedAt         DateTime           @default(now())
+  reviewStartedAt     DateTime?
+  decidedAt           DateTime?
+  reviewerId          String?
+  reviewer            AdminUser?         @relation(fields: [reviewerId], references: [id])
+  decisionReason      String?
+  customerMessage     String?
+  providerReference   String?
+  providerCheckStatus String?
+  riskLevel           RiskLevel?
+  createdAt           DateTime           @default(now())
+  updatedAt           DateTime           @updatedAt
+  documents           IdentityDocument[]
+
+  @@index([status, submittedAt])
+  @@index([userId])
+  @@map("kyc_applications")
+}
+
+// ───────────────────────────── Wallets & ledger ─────────────────────────────
+
+model Wallet {
+  id              String        @id @default(cuid())
+  userId          String
+  user            User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  currency        Currency
+  status          WalletStatus  @default(ACTIVE)
+  ledgerAccountId String        @unique
+  ledgerAccount   LedgerAccount @relation(fields: [ledgerAccountId], references: [id], onDelete: Restrict)
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+
+  paymentTransactions PaymentTransaction[]
+  cards               Card[]
+  cardRequests        CardRequest[]
+  deposits            Deposit[]
+  withdrawals         Withdrawal[]
+  sentTransfers       Transfer[]           @relation("TransferSenderWallet")
+  receivedTransfers   Transfer[]           @relation("TransferRecipientWallet")
+
+  @@unique([userId, currency])
+  @@map("wallets")
+}
+
+model LedgerAccount {
+  id            String               @id @default(cuid())
+  code          String               @unique
+  name          String
+  type          LedgerAccountType
+  purpose       LedgerAccountPurpose
+  currency      Currency
+  normalBalance EntryDirection
+  allowNegative Boolean              @default(false)
+  balanceMinor  BigInt               @default(0)
+  version       Int                  @default(0)
+  createdAt     DateTime             @default(now())
+  updatedAt     DateTime             @updatedAt
+
+  wallet  Wallet?
+  entries LedgerEntry[]
+
+  @@index([purpose, currency])
+  @@map("ledger_accounts")
+}
+
+/// Append-only. One balanced double-entry posting (sum of debits == sum of credits).
+model LedgerTransaction {
+  id                   String                @id @default(cuid())
+  reference            String                @unique
+  idempotencyKey       String                @unique
+  kind                 LedgerTransactionKind
+  currency             Currency
+  description          String
+  paymentTransactionId String?
+  paymentTransaction   PaymentTransaction?   @relation(fields: [paymentTransactionId], references: [id], onDelete: Restrict)
+  approvalRequestId    String?
+  approvalRequest      ApprovalRequest?      @relation(fields: [approvalRequestId], references: [id], onDelete: Restrict)
+  createdByType        ActorType
+  createdById          String?
+  metadata             Json                  @default("{}")
+  postedAt             DateTime              @default(now())
+  entries              LedgerEntry[]
+
+  @@index([paymentTransactionId])
+  @@index([postedAt])
+  @@index([kind])
+  @@map("ledger_transactions")
+}
+
+/// Append-only. Amounts are positive integers in minor units; direction carries the sign.
+model LedgerEntry {
+  id                  String            @id @default(cuid())
+  ledgerTransactionId String
+  ledgerTransaction   LedgerTransaction @relation(fields: [ledgerTransactionId], references: [id], onDelete: Restrict)
+  ledgerAccountId     String
+  ledgerAccount       LedgerAccount     @relation(fields: [ledgerAccountId], references: [id], onDelete: Restrict)
+  direction           EntryDirection
+  amountMinor         BigInt
+  currency            Currency
+  balanceAfterMinor   BigInt
+  createdAt           DateTime          @default(now())
+
+  @@index([ledgerAccountId, createdAt])
+  @@index([ledgerTransactionId])
+  @@map("ledger_entries")
+}
+
+/// Customer-facing transaction record (what appears in history and receipts).
+model PaymentTransaction {
+  id                   String               @id @default(cuid())
+  reference            String               @unique
+  userId               String
+  user                 User                 @relation(fields: [userId], references: [id], onDelete: Restrict)
+  walletId             String
+  wallet               Wallet               @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  category             TransactionCategory
+  direction            TransactionDirection
+  status               TransactionStatus    @default(PENDING)
+  amountMinor          BigInt
+  feeMinor             BigInt               @default(0)
+  currency             Currency
+  description          String?
+  merchantName         String?
+  merchantCategoryCode String?
+  merchantCountry      String?
+  channel              String?
+  counterpartyName     String?
+  cardId               String?
+  card                 Card?                @relation(fields: [cardId], references: [id], onDelete: Restrict)
+  transferId           String?
+  transfer             Transfer?            @relation(fields: [transferId], references: [id], onDelete: Restrict)
+  depositId            String?
+  deposit              Deposit?             @relation(fields: [depositId], references: [id], onDelete: Restrict)
+  withdrawalId         String?
+  withdrawal           Withdrawal?          @relation(fields: [withdrawalId], references: [id], onDelete: Restrict)
+  relatedTransactionId String?
+  relatedTransaction   PaymentTransaction?  @relation("RelatedTransaction", fields: [relatedTransactionId], references: [id], onDelete: Restrict)
+  relatedFrom          PaymentTransaction[] @relation("RelatedTransaction")
+  providerReference    String?              @unique
+  failureReason        String?
+  metadata             Json                 @default("{}")
+  completedAt          DateTime?
+  createdAt            DateTime             @default(now())
+  updatedAt            DateTime             @updatedAt
+
+  ledgerTransactions LedgerTransaction[]
+  amlAlerts          AmlAlert[]
+
+  @@index([userId, createdAt])
+  @@index([walletId, createdAt])
+  @@index([status])
+  @@index([category, createdAt])
+  @@map("payment_transactions")
+}
+
+model Transfer {
+  id                String            @id @default(cuid())
+  reference         String            @unique
+  idempotencyKey    String            @unique
+  senderUserId      String
+  sender            User              @relation("TransferSender", fields: [senderUserId], references: [id], onDelete: Restrict)
+  recipientUserId   String
+  recipient         User              @relation("TransferRecipient", fields: [recipientUserId], references: [id], onDelete: Restrict)
+  senderWalletId    String
+  senderWallet      Wallet            @relation("TransferSenderWallet", fields: [senderWalletId], references: [id], onDelete: Restrict)
+  recipientWalletId String
+  recipientWallet   Wallet            @relation("TransferRecipientWallet", fields: [recipientWalletId], references: [id], onDelete: Restrict)
+  amountMinor       BigInt
+  feeMinor          BigInt            @default(0)
+  currency          Currency
+  note              String?
+  status            TransactionStatus @default(PENDING)
+  providerReference String?
+  failureReason     String?
+  createdAt         DateTime          @default(now())
+  completedAt       DateTime?
+
+  paymentTransactions PaymentTransaction[]
+
+  @@index([senderUserId, createdAt])
+  @@index([recipientUserId, createdAt])
+  @@map("transfers")
+}
+
+model Deposit {
+  id                String            @id @default(cuid())
+  reference         String            @unique
+  idempotencyKey    String            @unique
+  userId            String
+  user              User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  walletId          String
+  wallet            Wallet            @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  amountMinor       BigInt
+  currency          Currency
+  method            DepositMethod
+  status            TransactionStatus @default(PENDING)
+  providerReference String?           @unique
+  instructions      Json              @default("{}")
+  failureReason     String?
+  expiresAt         DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  paymentTransactions PaymentTransaction[]
+
+  @@index([userId, createdAt])
+  @@index([status])
+  @@map("deposits")
+}
+
+model Withdrawal {
+  id                String            @id @default(cuid())
+  reference         String            @unique
+  idempotencyKey    String            @unique
+  userId            String
+  user              User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  walletId          String
+  wallet            Wallet            @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  amountMinor       BigInt
+  feeMinor          BigInt            @default(0)
+  currency          Currency
+  destinationType   String
+  destinationEnc    String
+  destinationMasked String
+  status            TransactionStatus @default(PENDING)
+  providerReference String?           @unique
+  failureReason     String?
+  completedAt       DateTime?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  paymentTransactions PaymentTransaction[]
+
+  @@index([userId, createdAt])
+  @@index([status])
+  @@map("withdrawals")
+}
+
+model ExchangeRate {
+  id                String   @id @default(cuid())
+  baseCurrency      Currency
+  quoteCurrency     Currency
+  rate              Decimal  @db.Decimal(20, 8)
+  source            String
+  effectiveAt       DateTime
+  approvalRequestId String?
+  createdById       String
+  approvedById      String
+  createdAt         DateTime @default(now())
+
+  @@index([baseCurrency, quoteCurrency, effectiveAt])
+  @@map("exchange_rates")
+}
+
+// ───────────────────────────── Cards ─────────────────────────────
+
+/// Tokenized card record. No PAN / CVV / track data is ever stored.
+model Card {
+  id                           String          @id @default(cuid())
+  userId                       String
+  user                         User            @relation(fields: [userId], references: [id], onDelete: Restrict)
+  walletId                     String
+  wallet                       Wallet          @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  network                      CardNetwork
+  productType                  CardProductType
+  form                         CardForm
+  currency                     Currency
+  status                       CardStatus      @default(REQUESTED)
+  nameOnCard                   String
+  last4                        String?
+  expiryMonth                  Int?
+  expiryYear                   Int?
+  providerCardToken            String?         @unique
+  isSandbox                    Boolean         @default(true)
+  perTransactionLimitMinor     BigInt?
+  dailyLimitMinor              BigInt?
+  monthlyLimitMinor            BigInt?
+  onlinePaymentsEnabled        Boolean         @default(true)
+  internationalPaymentsEnabled Boolean         @default(false)
+  deliveryStatus               DeliveryStatus  @default(NOT_APPLICABLE)
+  deliveryTrackingRef          String?
+  deliveryAddress              Json?
+  issuedAt                     DateTime?
+  activatedAt                  DateTime?
+  frozenAt                     DateTime?
+  blockedAt                    DateTime?
+  blockedReason                String?
+  cancelledAt                  DateTime?
+  replacesCardId               String?         @unique
+  replacesCard                 Card?           @relation("CardReplacement", fields: [replacesCardId], references: [id], onDelete: Restrict)
+  replacedBy                   Card?           @relation("CardReplacement")
+  createdAt                    DateTime        @default(now())
+  updatedAt                    DateTime        @updatedAt
+
+  request             CardRequest?
+  paymentTransactions PaymentTransaction[]
+
+  @@index([userId])
+  @@index([status])
+  @@map("cards")
+}
+
+model CardRequest {
+  id                String            @id @default(cuid())
+  reference         String            @unique
+  idempotencyKey    String            @unique
+  userId            String
+  user              User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  walletId          String
+  wallet            Wallet            @relation(fields: [walletId], references: [id], onDelete: Restrict)
+  cardId            String            @unique
+  card              Card              @relation(fields: [cardId], references: [id], onDelete: Restrict)
+  type              CardRequestType   @default(NEW)
+  replacementReason String?
+  network           CardNetwork
+  productType       CardProductType
+  form              CardForm
+  currency          Currency
+  deliveryAddress   Json?
+  feeMinor          BigInt            @default(0)
+  feeTransactionId  String?
+  status            CardRequestStatus @default(REQUESTED)
+  reviewedById      String?
+  reviewedBy        AdminUser?        @relation(fields: [reviewedById], references: [id])
+  reviewNote        String?
+  reviewedAt        DateTime?
+  submittedAt       DateTime?
+  providerReference String?           @unique
+  failureReason     String?
+  createdAt         DateTime          @default(now())
+  updatedAt         DateTime          @updatedAt
+
+  @@index([status, createdAt])
+  @@index([userId])
+  @@map("card_requests")
+}
+
+model ProviderReference {
+  id         String   @id @default(cuid())
+  provider   String
+  entityType String
+  entityId   String
+  externalId String
+  status     String
+  metadata   Json     @default("{}")
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@unique([provider, externalId])
+  @@index([entityType, entityId])
+  @@map("provider_references")
+}
+
+// ─────────────────────── Notifications & support ───────────────────────
+
+model Notification {
+  id                String              @id @default(cuid())
+  userId            String?
+  user              User?               @relation(fields: [userId], references: [id], onDelete: Restrict)
+  adminUserId       String?
+  channel           NotificationChannel
+  template          String
+  title             String
+  body              String
+  data              Json                @default("{}")
+  destination       String?
+  status            NotificationStatus  @default(QUEUED)
+  provider          String?
+  providerMessageId String?
+  errorMessage      String?
+  readAt            DateTime?
+  sentAt            DateTime?
+  createdAt         DateTime            @default(now())
+
+  @@index([userId, channel, createdAt])
+  @@index([status])
+  @@map("notifications")
+}
+
+model SupportTicket {
+  id            String         @id @default(cuid())
+  number        Int            @unique @default(autoincrement())
+  userId        String?
+  user          User?          @relation(fields: [userId], references: [id], onDelete: Restrict)
+  guestName     String?
+  guestEmail    String?
+  guestPhone    String?
+  category      TicketCategory
+  priority      TicketPriority @default(NORMAL)
+  status        TicketStatus   @default(OPEN)
+  subject       String
+  assignedToId  String?
+  assignedTo    AdminUser?     @relation(fields: [assignedToId], references: [id])
+  lastMessageAt DateTime       @default(now())
+  resolvedAt    DateTime?
+  closedAt      DateTime?
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+
+  messages SupportMessage[]
+
+  @@index([status, priority])
+  @@index([userId])
+  @@map("support_tickets")
+}
+
+model SupportMessage {
+  id            String            @id @default(cuid())
+  ticketId      String
+  ticket        SupportTicket     @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  authorType    MessageAuthorType
+  authorUserId  String?
+  authorAdminId String?
+  authorAdmin   AdminUser?        @relation(fields: [authorAdminId], references: [id])
+  body          String
+  isInternal    Boolean           @default(false)
+  attachmentIds String[]          @default([])
+  createdAt     DateTime          @default(now())
+
+  @@index([ticketId, createdAt])
+  @@map("support_messages")
+}
+
+// ─────────────────────── Administration & access ───────────────────────
+
+model AdminUser {
+  id                  String      @id @default(cuid())
+  email               String      @unique
+  name                String
+  passwordHash        String
+  roleId              String
+  role                Role        @relation(fields: [roleId], references: [id])
+  status              AdminStatus @default(ACTIVE)
+  mfaSecretEnc        String?
+  mfaPendingSecretEnc String?
+  mfaEnabledAt        DateTime?
+  mfaLastUsedStep     Int?
+  failedLoginCount    Int         @default(0)
+  lockedUntil         DateTime?
+  lastLoginAt         DateTime?
+  passwordChangedAt   DateTime    @default(now())
+  createdById         String?
+  createdAt           DateTime    @default(now())
+  updatedAt           DateTime    @updatedAt
+  deletedAt           DateTime?
+
+  sessions             Session[]
+  reviewedKyc          KycApplication[]
+  reviewedCardRequests CardRequest[]
+  assignedTickets      SupportTicket[]
+  supportMessages      SupportMessage[]
+  makerApprovals       ApprovalRequest[] @relation("ApprovalMaker")
+  checkerApprovals     ApprovalRequest[] @relation("ApprovalChecker")
+  assignedCases        ComplianceCase[]  @relation("CaseAssignee")
+  caseNotes            CaseNote[]
+  reviewedAlerts       AmlAlert[]
+
+  @@map("admin_users")
+}
+
+model Role {
+  id          String           @id @default(cuid())
+  key         String           @unique
+  name        String
+  description String?
+  admins      AdminUser[]
+  permissions RolePermission[]
+
+  @@map("roles")
+}
+
+model Permission {
+  id          String           @id @default(cuid())
+  key         String           @unique
+  description String?
+  roles       RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String
+  role         Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permissionId String
+  permission   Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+model Session {
+  id            String         @id @default(cuid())
+  tokenHash     String         @unique
+  subject       SessionSubject
+  stage         SessionStage   @default(ACTIVE)
+  userId        String?
+  user          User?          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  adminUserId   String?
+  adminUser     AdminUser?     @relation(fields: [adminUserId], references: [id], onDelete: Cascade)
+  ipAddress     String?
+  userAgent     String?
+  createdAt     DateTime       @default(now())
+  lastSeenAt    DateTime       @default(now())
+  expiresAt     DateTime
+  revokedAt     DateTime?
+  revokedReason String?
+
+  @@index([userId])
+  @@index([adminUserId])
+  @@index([expiresAt])
+  @@map("sessions")
+}
+
+model OtpChallenge {
+  id            String     @id @default(cuid())
+  userId        String
+  user          User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  purpose       OtpPurpose
+  channel       OtpChannel
+  codeHash      String
+  expiresAt     DateTime
+  attempts      Int        @default(0)
+  maxAttempts   Int        @default(5)
+  consumedAt    DateTime?
+  invalidatedAt DateTime?
+  sessionId     String?
+  ipAddress     String?
+  createdAt     DateTime   @default(now())
+
+  @@index([userId, purpose, createdAt])
+  @@map("otp_challenges")
+}
+
+/// Append-only, hash-chained (tamper-evident) record of sensitive actions.
+model AuditLog {
+  id         BigInt    @id @default(autoincrement())
+  actorType  ActorType
+  actorId    String?
+  actorLabel String?
+  action     String
+  entityType String?
+  entityId   String?
+  metadata   Json      @default("{}")
+  ipAddress  String?
+  userAgent  String?
+  requestId  String?
+  prevHash   String
+  hash       String    @unique
+  createdAt  DateTime  @default(now())
+
+  @@index([action, createdAt])
+  @@index([entityType, entityId])
+  @@index([actorType, actorId])
+  @@index([createdAt])
+  @@map("audit_logs")
+}
+
+/// Maker-checker workflow for financial adjustments, refunds, settings and exchange rates.
+model ApprovalRequest {
+  id                String         @id @default(cuid())
+  reference         String         @unique
+  type              ApprovalType
+  status            ApprovalStatus @default(PENDING)
+  payload           Json
+  summary           String
+  reason            String
+  externalReference String?
+  makerId           String
+  maker             AdminUser      @relation("ApprovalMaker", fields: [makerId], references: [id])
+  checkerId         String?
+  checker           AdminUser?     @relation("ApprovalChecker", fields: [checkerId], references: [id])
+  checkerNote       String?
+  decidedAt         DateTime?
+  executedAt        DateTime?
+  result            Json?
+  errorMessage      String?
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  ledgerTransactions LedgerTransaction[]
+
+  @@index([status, createdAt])
+  @@map("approval_requests")
+}
+
+// ───────────────────────────── Compliance ─────────────────────────────
+
+model AmlAlert {
+  id                   String              @id @default(cuid())
+  reference            String              @unique
+  userId               String
+  user                 User                @relation(fields: [userId], references: [id], onDelete: Restrict)
+  paymentTransactionId String?
+  paymentTransaction   PaymentTransaction? @relation(fields: [paymentTransactionId], references: [id], onDelete: Restrict)
+  rule                 AmlRule
+  severity             RiskLevel
+  status               AmlAlertStatus      @default(OPEN)
+  details              Json                @default("{}")
+  dedupeKey            String              @unique
+  caseId               String?
+  case                 ComplianceCase?     @relation(fields: [caseId], references: [id])
+  reviewedById         String?
+  reviewedBy           AdminUser?          @relation(fields: [reviewedById], references: [id])
+  reviewNote           String?
+  reviewedAt           DateTime?
+  createdAt            DateTime            @default(now())
+  updatedAt            DateTime            @updatedAt
+
+  @@index([status, createdAt])
+  @@index([userId])
+  @@map("aml_alerts")
+}
+
+model ComplianceCase {
+  id                   String               @id @default(cuid())
+  reference            String               @unique
+  userId               String
+  user                 User                 @relation(fields: [userId], references: [id], onDelete: Restrict)
+  title                String
+  summary              String?
+  status               ComplianceCaseStatus @default(OPEN)
+  priority             TicketPriority       @default(NORMAL)
+  riskLevel            RiskLevel            @default(MEDIUM)
+  assignedToId         String?
+  assignedTo           AdminUser?           @relation("CaseAssignee", fields: [assignedToId], references: [id])
+  openedById           String
+  strStatus            StrStatus            @default(NOT_STARTED)
+  strNarrative         String?
+  strDraftedById       String?
+  strApprovedById      String?
+  strFiledById         String?
+  strExternalReference String?
+  strFiledAt           DateTime?
+  decisionNote         String?
+  closedAt             DateTime?
+  createdAt            DateTime             @default(now())
+  updatedAt            DateTime             @updatedAt
+
+  alerts AmlAlert[]
+  notes  CaseNote[]
+
+  @@index([status, createdAt])
+  @@index([userId])
+  @@map("compliance_cases")
+}
+
+model CaseNote {
+  id        String         @id @default(cuid())
+  caseId    String
+  case      ComplianceCase @relation(fields: [caseId], references: [id], onDelete: Cascade)
+  authorId  String
+  author    AdminUser      @relation(fields: [authorId], references: [id])
+  body      String
+  createdAt DateTime       @default(now())
+
+  @@index([caseId, createdAt])
+  @@map("case_notes")
+}
+
+// ─────────────────────── Integration & platform ───────────────────────
+
+model WebhookEvent {
+  id          String        @id @default(cuid())
+  provider    String
+  eventId     String
+  eventType   String
+  payload     Json
+  status      WebhookStatus @default(RECEIVED)
+  attempts    Int           @default(0)
+  lastError   String?
+  receivedAt  DateTime      @default(now())
+  processedAt DateTime?
+
+  @@unique([provider, eventId])
+  @@index([status, receivedAt])
+  @@map("webhook_events")
+}
+
+model SystemSetting {
+  key         String   @id
+  value       Json
+  version     Int      @default(1)
+  updatedById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("system_settings")
+}
+
+model IdempotencyRecord {
+  id             String            @id @default(cuid())
+  scope          String
+  actorId        String
+  key            String
+  requestHash    String
+  status         IdempotencyStatus @default(IN_PROGRESS)
+  responseStatus Int?
+  responseBody   Json?
+  createdAt      DateTime          @default(now())
+  expiresAt      DateTime
+
+  @@unique([scope, actorId, key])
+  @@index([expiresAt])
+  @@map("idempotency_records")
+}
+
+model RateLimitBucket {
+  key         String   @id
+  count       Int
+  windowStart DateTime
+  expiresAt   DateTime
+
+  @@index([expiresAt])
+  @@map("rate_limit_buckets")
+}
