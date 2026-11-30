@@ -1,0 +1,14 @@
+node_modules
+.next
+.git
+.env
+.env.*
+!.env.example
+storage
+coverage
+tests/**/__snapshots__
+.seed-credentials.local.json
+*.log
+tsconfig.tsbuildinfo
+Dockerfile
+docker-compose.yml

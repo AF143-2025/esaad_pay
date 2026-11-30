@@ -1,0 +1,70 @@
+# ESAAD PAY — local / staging stack (SANDBOX MODE by default — NO REAL MONEY).
+# Usage:
+#   cp .env.example .env    # fill in every secret (openssl rand -hex 32) and POSTGRES_PASSWORD
+#   docker compose up -d --build
+#   docker compose run --rm -e NODE_ENV=development migrate npx tsx prisma/seed.ts   # optional fictional demo data (sandbox only)
+name: esaad-pay
+
+services:
+  db:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: esaad
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: esaad_pay
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U esaad -d esaad_pay"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    # Not published to the host. Uncomment for local debugging only:
+    # ports: ["127.0.0.1:5432:5432"]
+
+  migrate:
+    build:
+      context: .
+      target: build
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://esaad:${POSTGRES_PASSWORD}@db:5432/esaad_pay?schema=public
+      UPLOAD_DIR: /app/storage/uploads
+    command: ["sh", "-c", "npx prisma migrate deploy && npx tsx prisma/bootstrap.ts"]
+    volumes:
+      - uploads:/app/storage
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
+  app:
+    build:
+      context: .
+      target: runtime
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      NODE_ENV: production
+      DATABASE_URL: postgresql://esaad:${POSTGRES_PASSWORD}@db:5432/esaad_pay?schema=public
+      UPLOAD_DIR: /app/storage/uploads
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    volumes:
+      - uploads:/app/storage
+    read_only: true
+    tmpfs:
+      - /tmp
+      - /app/.next/cache:uid=1001,gid=1001,mode=0700
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+volumes:
+  pgdata:
+  uploads:

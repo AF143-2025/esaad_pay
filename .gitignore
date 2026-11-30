@@ -1,0 +1,27 @@
+# dependencies
+node_modules/
+
+# next.js
+.next/
+out/
+next-env.d.ts
+*.tsbuildinfo
+
+# testing
+coverage/
+
+# environment — never commit real secrets
+.env
+.env.*
+!.env.example
+
+# local encrypted uploads and generated dev credentials
+storage/
+.seed-credentials.local.json
+
+# logs
+npm-debug.log*
+*.log
+
+# OS
+.DS_Store
