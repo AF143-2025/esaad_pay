@@ -16,7 +16,7 @@ coverage/
 !.env.example
 
 # local encrypted uploads and generated dev credentials
-storage/
+/storage/
 .seed-credentials.local.json
 
 # logs
